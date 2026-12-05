@@ -98,6 +98,14 @@ def test_high_memory_predictors_use_bounded_on_demand_task():
         "ZZ1_AnalystValue_AOP_PredictedFE_IntrinsicValue", "ZZ1_EBM_BPEBM",
         "ZZ1_grcapx_grcapx1y_grcapx3y",
         "ZZ1_RIO_MB_RIO_Disp_RIO_Turnover_RIO_Volatility",
+        "DebtIssuance", "DelCOA", "DelEqu", "DelFINL", "DelLTI", "DelNetFin",
+        "EP", "EarningsConsistency", "GP", "GrAdExp", "Leverage", "NOA",
+        "NetDebtFinance", "NetDebtPrice", "NetEquityFinance", "NetPayoutYield",
+        "OperProf", "PayoutYield", "RD", "RDAbility", "RDS", "RDcap",
+        "RoE", "SP", "ShareRepurchase", "Tax", "ZZ1_FR_FRbook",
+        "ZZ1_IntanBM_IntanSP_IntanCFP_IntanEP", "ZZ1_OrgCap_OrgCapNoAdj",
+        "ZZ2_IdioVolAHT", "ZZ2_PriceDelaySlope_PriceDelayRsq_PriceDelayTstat",
+        "dNoa", "fgr5yrLag", "hire", "tang",
     }
     assert set(high_memory_predictors) <= {
         item["predictor"] for item in _definition()["States"]["PreparePredictors"]["Result"]
