@@ -1,0 +1,87 @@
+{
+  "StartAt": "CheckPublications",
+  "TimeoutSeconds": 430000,
+  "States": {
+    "CheckPublications": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AvailabilityFunctionArn}",
+        "Payload": {"mode": "ibes_eps_refresh_status", "scheduled_at.$": "$.time"}
+      },
+      "ResultSelector": {"publication.$": "$.Payload"},
+      "ResultPath": "$.refresh",
+      "Next": "ChooseRefreshAction"
+    },
+    "ChooseRefreshAction": {
+      "Type": "Choice",
+      "Choices": [
+        {"Variable": "$.refresh.publication.state", "StringEquals": "already_published", "Next": "Complete"},
+        {"Variable": "$.refresh.publication.state", "StringEquals": "ready", "Next": "RefreshEps"},
+        {"Variable": "$.refresh.publication.state", "StringEquals": "waiting_for_crsp", "Next": "WaitForCrsp"}
+      ],
+      "Default": "PublicationCheckFailed"
+    },
+    "WaitForCrsp": {
+      "Type": "Wait",
+      "Seconds": 900,
+      "Next": "CheckPublications"
+    },
+    "RefreshEps": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::ecs:runTask.sync",
+      "TimeoutSeconds": 3600,
+      "Parameters": {
+        "Cluster": "${ClusterArn}",
+        "TaskDefinition": "${TaskFamily}",
+        "ClientToken.$": "States.Hash($.time, 'SHA-256')",
+        "LaunchType": "FARGATE",
+        "NetworkConfiguration": {
+          "AwsvpcConfiguration": {
+            "AssignPublicIp": "ENABLED",
+            "SecurityGroups": ["${SecurityGroup}"],
+            "Subnets.$": "States.StringSplit('${PublicSubnetIds}', ',')"
+          }
+        },
+        "Overrides": {
+          "ContainerOverrides": [{
+            "Name": "crosssection-refinitiv",
+            "Environment": [{
+              "Name": "IBES_EPS_EXPECTED_CRSP_SHA256",
+              "Value.$": "$.refresh.publication.crsp_manifest_sha256"
+            }]
+          }]
+        }
+      },
+      "ResultPath": "$.task",
+      "Next": "CheckTaskExit"
+    },
+    "CheckTaskExit": {
+      "Type": "Choice",
+      "Choices": [{"Variable": "$.task.Containers[0].ExitCode", "NumericEquals": 0, "Next": "VerifyPublications"}],
+      "Default": "PublicationCheckFailed"
+    },
+    "VerifyPublications": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${AvailabilityFunctionArn}",
+        "Payload": {"mode": "ibes_eps_refresh_status", "scheduled_at.$": "$.time"}
+      },
+      "ResultSelector": {"publication.$": "$.Payload"},
+      "ResultPath": "$.refresh",
+      "Next": "CheckPublished"
+    },
+    "CheckPublished": {
+      "Type": "Choice",
+      "Choices": [{"Variable": "$.refresh.publication.state", "StringEquals": "already_published", "Next": "Complete"}],
+      "Default": "PublicationCheckFailed"
+    },
+    "Complete": {"Type": "Succeed"},
+    "PublicationCheckFailed": {
+      "Type": "Fail",
+      "Error": "IbesEpsPublicationBlocked",
+      "Cause": "Monthly CRSP was unavailable by the cutoff or both IBES EPS outputs did not pass publication."
+    }
+  }
+}

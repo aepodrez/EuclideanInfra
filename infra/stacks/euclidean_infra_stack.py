@@ -98,6 +98,8 @@ FIREHOSE_ARN = f"arn:aws:firehose:{REGION}:{ACCOUNT}:deliverystream/{FIREHOSE_NA
 USASPENDING_FAMILY = "euclidean-usaspending"
 FF_FAMILY = "euclidean-build-ff-portfolios"
 REFINITIV_FAMILY = "euclidean-data-ingress-refinitiv"  # task def registered by DataIngressModel
+IBES_EPS_REFRESH_NAME = "EuclideanIbesEpsRefresh"
+IBES_EPS_REFRESH_ARN = f"arn:aws:states:{REGION}:{ACCOUNT}:stateMachine:{IBES_EPS_REFRESH_NAME}"
 MARKET_DATA_IMAGE = f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com/euclidean-market-data:latest"
 
 ASSETS_DIR = os.path.join(os.path.dirname(__file__), "..", "assets")
@@ -646,7 +648,7 @@ class EuclideanInfraStack(Stack):
             },
         )
 
-        # -- ibes-eps events role (task def + task roles live in DataIngressModel) --
+        # -- IBES EPS events role --
         iam.Role(
             self, "IbesEpsEventsRole",
             role_name="euclidean-ibes-eps-events",
@@ -654,17 +656,8 @@ class EuclideanInfraStack(Stack):
             inline_policies={
                 "euclidean-ibes-eps-events": iam.PolicyDocument(statements=[
                     iam.PolicyStatement(
-                        actions=["ecs:RunTask"],
-                        resources=[f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{REFINITIV_FAMILY}:*"],
-                    ),
-                    iam.PolicyStatement(
-                        actions=["iam:PassRole"],
-                        resources=[
-                            role_arn("euclidean-data-ingress-execution-role"),
-                            role_arn("euclidean-data-ingress-task-role"),
-                            role_arn("euclidean-data-ingress-task-role-refinitiv-runtime"),
-                        ],
-                        conditions={"StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}},
+                        actions=["states:StartExecution"],
+                        resources=[IBES_EPS_REFRESH_ARN],
                     ),
                 ])
             },
@@ -850,24 +843,62 @@ class EuclideanInfraStack(Stack):
             ],
         )
 
+        with open(os.path.join(ASSETS_DIR, "ibes_eps_refresh_definition.json")) as f:
+            ibes_eps_definition = f.read()
+        ibes_availability_arn = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:euclidean-predictor-availability"
+        ibes_eps_refresh_role = iam.Role(
+            self, "IbesEpsRefreshRole",
+            assumed_by=iam.ServicePrincipal("states.amazonaws.com"),
+            inline_policies={
+                "IbesEpsRefresh": iam.PolicyDocument(statements=[
+                    iam.PolicyStatement(actions=["lambda:InvokeFunction"], resources=[ibes_availability_arn]),
+                    iam.PolicyStatement(
+                        actions=["ecs:RunTask"],
+                        resources=[f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{REFINITIV_FAMILY}:*"],
+                        conditions={"ArnEquals": {"ecs:cluster": CLUSTER_ARN}},
+                    ),
+                    iam.PolicyStatement(
+                        actions=["ecs:StopTask", "ecs:DescribeTasks"],
+                        resources=[f"arn:aws:ecs:{REGION}:{ACCOUNT}:task/{CLUSTER_NAME}/*"],
+                    ),
+                    iam.PolicyStatement(
+                        actions=["iam:PassRole"],
+                        resources=[
+                            role_arn("euclidean-data-ingress-execution-role"),
+                            role_arn("euclidean-data-ingress-task-role-refinitiv-runtime"),
+                        ],
+                        conditions={"StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}},
+                    ),
+                    iam.PolicyStatement(
+                        actions=["events:PutTargets", "events:PutRule", "events:DescribeRule"],
+                        resources=[f"arn:aws:events:{REGION}:{ACCOUNT}:rule/StepFunctionsGetEventsForECSTaskRule"],
+                    ),
+                ]),
+            },
+        )
+        ibes_eps_refresh = sfn.CfnStateMachine(
+            self, "IbesEpsRefresh",
+            state_machine_name=IBES_EPS_REFRESH_NAME,
+            role_arn=ibes_eps_refresh_role.role_arn,
+            definition_string=ibes_eps_definition,
+            definition_substitutions={
+                "AvailabilityFunctionArn": ibes_availability_arn,
+                "ClusterArn": CLUSTER_ARN,
+                "TaskFamily": REFINITIV_FAMILY,
+                "SecurityGroup": SG_ID,
+                "PublicSubnetIds": ",".join(subnet[0] for subnet in PUBLIC_SUBNETS),
+            },
+        )
         events.CfnRule(
             self, "IbesEpsRule",
             name="euclidean-ibes-eps-monthly",
-            description="Monthly IBES EPS-estimate refresh (Adjusted + Unadjusted) on ECS Fargate",
-            # Monthly CRSP publishes at 06:00 UTC; EPS consumes it, then the
-            # IBES/CRSP link consumes EPS at 07:00 UTC.
+            description="Refresh monthly IBES EPS estimates after CRSP publication",
             schedule_expression="cron(30 6 1 * ? *)",
             targets=None if import_mode else [
                 events.CfnRule.TargetProperty(
                     id="Target0",
-                    arn=CLUSTER_ARN,
+                    arn=ibes_eps_refresh.attr_arn,
                     role_arn=role_arn("euclidean-ibes-eps-events"),
-                    ecs_parameters=events.CfnRule.EcsParametersProperty(
-                        # Bare-family ARN: EventBridge resolves the latest ACTIVE
-                        # revision registered by the DataIngressModel CI.
-                        task_definition_arn=f"arn:aws:ecs:{REGION}:{ACCOUNT}:task-definition/{REFINITIV_FAMILY}",
-                        **ecs_target_common,
-                    ),
                 )
             ],
         )

@@ -12,10 +12,27 @@ def _definition():
     return json.loads(DEFINITION.read_text())
 
 
-def test_ibes_event_role_can_pass_the_scoped_refinitiv_runtime_role():
+def test_ibes_refresh_role_can_pass_the_scoped_refinitiv_runtime_role():
     source = INFRA_STACK.read_text()
 
     assert 'role_arn("euclidean-data-ingress-task-role-refinitiv-runtime")' in source
+
+
+def test_ibes_schedule_waits_for_exact_crsp_and_rechecks_both_panels():
+    definition = json.loads(DEFINITION.with_name("ibes_eps_refresh_definition.json").read_text())
+    states = definition["States"]
+    assert definition["StartAt"] == "CheckPublications"
+    assert states["WaitForCrsp"]["Next"] == "CheckPublications"
+    assert states["WaitForCrsp"]["Seconds"] == 900
+    task = states["RefreshEps"]
+    assert task["TimeoutSeconds"] == 3600
+    assert task["Parameters"]["ClientToken.$"] == "States.Hash($.time, 'SHA-256')"
+    assert task["Parameters"]["Overrides"]["ContainerOverrides"][0]["Environment"] == [{
+        "Name": "IBES_EPS_EXPECTED_CRSP_SHA256",
+        "Value.$": "$.refresh.publication.crsp_manifest_sha256",
+    }]
+    assert states["CheckTaskExit"]["Choices"][0]["Next"] == "VerifyPublications"
+    assert states["CheckPublished"]["Choices"][0]["StringEquals"] == "already_published"
 
 
 def test_predictor_map_uses_item_payload_path_and_collects_branch_failures():
