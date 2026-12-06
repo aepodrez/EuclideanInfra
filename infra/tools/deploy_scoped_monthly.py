@@ -1,4 +1,4 @@
-"""Release only the month-end state machine and its RunTask permission.
+"""Release an explicitly scoped monthly workflow without unrelated template drift.
 
 This intentionally starts from the *deployed* CloudFormation template. The
 CDK synthesis currently includes unrelated retention drift; copying its whole
@@ -31,6 +31,12 @@ FILE_PUBLISHING_ROLE = (
 RESOURCE_PROPERTIES = {
     "Pipeline": "DefinitionString",
     "StepFunctionRoleC4BAB6F8": "Policies",
+}
+IBES_PROPERTIES = {
+    "IbesEpsRule": {"Description", "Targets"},
+    "IbesEpsEventsRoleA176D860": {"Policies"},
+    "IbesEpsRefresh": None,
+    "IbesEpsRefreshRole78AA7412": None,
 }
 HIGH_MEMORY_TASK_ARN = (
     "arn:aws:ecs:us-east-1:954976294836:task-definition/"
@@ -113,10 +119,26 @@ def scoped_template(current: dict, synthesized: dict) -> dict:
     return result
 
 
+def scoped_ibes_template(current: dict, synthesized: dict) -> dict:
+    result = copy.deepcopy(current)
+    for resource, properties in IBES_PROPERTIES.items():
+        new = synthesized["Resources"][resource]
+        if properties is None:
+            result["Resources"][resource] = copy.deepcopy(new)
+            continue
+        existing = result["Resources"][resource]
+        if new["Type"] != existing["Type"]:
+            raise RuntimeError(f"{resource} changes resource type")
+        for name in properties:
+            existing["Properties"][name] = copy.deepcopy(new["Properties"][name])
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
     parser.add_argument("--execute", action="store_true")
+    parser.add_argument("--scope", choices=("monthly-readiness", "ibes-eps"), default="monthly-readiness")
     parser.add_argument(
         "--synthesized-template",
         type=Path,
@@ -137,14 +159,16 @@ def main() -> None:
     cfn = deployment.client("cloudformation")
     current = _template(cfn.get_template(StackName=STACK, TemplateStage="Processed")["TemplateBody"])
     synthesized = json.loads(args.synthesized_template.read_text(encoding="utf-8"))
-    desired = scoped_template(current, synthesized)
+    ibes = args.scope == "ibes-eps"
+    released = IBES_PROPERTIES if ibes else {key: {value} for key, value in RESOURCE_PROPERTIES.items()}
+    desired = (scoped_ibes_template if ibes else scoped_template)(current, synthesized)
     body = json.dumps(desired, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(body).hexdigest()
-    print(f"Scoped monthly template sha256={digest}; resources={sorted(RESOURCE_PROPERTIES)}")
+    print(f"Scoped {args.scope} template sha256={digest}; resources={sorted(released)}")
     if not args.execute:
         return
 
-    key = f"scoped/monthly-readiness/{args.sha}/{digest}.json"
+    key = f"scoped/{args.scope}/{args.sha}/{digest}.json"
     s3 = _assumed_session(FILE_PUBLISHING_ROLE, "ScopedMonthlyTemplate").client("s3")
     try:
         s3.put_object(
@@ -158,13 +182,13 @@ def main() -> None:
         if hashlib.sha256(existing).hexdigest() != digest:
             raise RuntimeError("Immutable deployment template collision") from error
 
-    name = f"november-readiness-{args.sha[:12]}-{int(time.time())}"
+    name = f"{args.scope}-{args.sha[:12]}-{int(time.time())}"
     url = f"https://{DEPLOY_BUCKET}.s3.us-east-1.amazonaws.com/{key}"
     response = cfn.create_change_set(
         StackName=STACK, ChangeSetName=name, ChangeSetType="UPDATE",
         TemplateURL=url, Capabilities=["CAPABILITY_NAMED_IAM"],
         Parameters=[{"ParameterKey": "BootstrapVersion", "UsePreviousValue": True}],
-        Description=f"Scoped November readiness from main {args.sha}",
+        Description=f"Scoped {args.scope} release from main {args.sha}",
     )
     change_set_id = response["Id"]
     while True:
@@ -181,32 +205,42 @@ def main() -> None:
     changes = detail.get("Changes", [])
     actual = {item["ResourceChange"]["LogicalResourceId"] for item in changes}
     expected = {
-        resource for resource in RESOURCE_PROPERTIES
-        if current["Resources"][resource] != desired["Resources"][resource]
+        resource for resource in released
+        if current["Resources"].get(resource) != desired["Resources"][resource]
     }
     if actual != expected:
         raise RuntimeError(f"Refusing non-scoped CloudFormation changes: {sorted(actual)}")
     for item in changes:
         change = item["ResourceChange"]
+        resource = change["LogicalResourceId"]
+        allowed = released[resource]
+        if resource not in current["Resources"] and allowed is None and change["Action"] == "Add":
+            continue
         if change["Action"] != "Modify" or change.get("Replacement") not in {"False", False}:
             raise RuntimeError(f"Refusing replacement or non-modification: {change}")
-        allowed = RESOURCE_PROPERTIES[change["LogicalResourceId"]]
         names = {
             entry.get("Target", {}).get("Name")
             for entry in change.get("Details", [])
             if entry.get("Target", {}).get("Attribute") == "Properties"
         }
-        if names and names != {allowed}:
+        if names and allowed is not None and not names <= allowed:
             raise RuntimeError(f"Refusing unexpected {change['LogicalResourceId']} fields: {names}")
 
     print(f"Executing scoped change set {change_set_id}")
     cfn.execute_change_set(ChangeSetName=change_set_id, StackName=STACK)
     cfn.get_waiter("stack_update_complete").wait(StackName=STACK)
     live = _template(cfn.get_template(StackName=STACK, TemplateStage="Processed")["TemplateBody"])
-    for resource, field in RESOURCE_PROPERTIES.items():
-        if live["Resources"][resource]["Properties"][field] != desired["Resources"][resource]["Properties"][field]:
-            raise RuntimeError(f"Post-deploy verification failed for {resource}.{field}")
-    print(f"Scoped monthly release complete from main {args.sha}")
+    for resource, fields in released.items():
+        actual_resource = live["Resources"][resource]
+        desired_resource = desired["Resources"][resource]
+        if fields is None:
+            if actual_resource["Properties"] != desired_resource["Properties"]:
+                raise RuntimeError(f"Post-deploy verification failed for {resource}")
+            continue
+        for field in fields:
+            if actual_resource["Properties"][field] != desired_resource["Properties"][field]:
+                raise RuntimeError(f"Post-deploy verification failed for {resource}.{field}")
+    print(f"Scoped {args.scope} release complete from main {args.sha}")
 
 
 if __name__ == "__main__":
