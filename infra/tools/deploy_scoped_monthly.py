@@ -138,7 +138,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
     parser.add_argument("--execute", action="store_true")
-    parser.add_argument("--scope", choices=("monthly-readiness", "ibes-eps"), default="monthly-readiness")
+    parser.add_argument("--scope", choices=("monthly-readiness", "ibes-eps", "month-end-hardening"), default="monthly-readiness")
     parser.add_argument(
         "--synthesized-template",
         type=Path,
@@ -162,6 +162,9 @@ def main() -> None:
     ibes = args.scope == "ibes-eps"
     released = IBES_PROPERTIES if ibes else {key: {value} for key, value in RESOURCE_PROPERTIES.items()}
     desired = (scoped_ibes_template if ibes else scoped_template)(current, synthesized)
+    if args.scope == "month-end-hardening":
+        desired = scoped_ibes_template(desired, synthesized)
+        released = {**released, **IBES_PROPERTIES}
     body = json.dumps(desired, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(body).hexdigest()
     print(f"Scoped {args.scope} template sha256={digest}; resources={sorted(released)}")

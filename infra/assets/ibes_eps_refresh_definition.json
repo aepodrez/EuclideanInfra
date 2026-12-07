@@ -18,7 +18,8 @@
       "Choices": [
         {"Variable": "$.refresh.publication.state", "StringEquals": "already_published", "Next": "Complete"},
         {"Variable": "$.refresh.publication.state", "StringEquals": "ready", "Next": "RefreshEps"},
-        {"Variable": "$.refresh.publication.state", "StringEquals": "waiting_for_crsp", "Next": "WaitForCrsp"}
+        {"Variable": "$.refresh.publication.state", "StringEquals": "waiting_for_crsp", "Next": "WaitForCrsp"},
+        {"Variable": "$.refresh.publication.state", "StringEquals": "waiting_for_refinitiv_window", "Next": "WaitForCrsp"}
       ],
       "Default": "PublicationCheckFailed"
     },
