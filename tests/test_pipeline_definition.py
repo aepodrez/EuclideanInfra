@@ -72,7 +72,13 @@ def test_predictor_map_uses_item_payload_path_and_collects_branch_failures():
         "ResultPath": "$.failure",
     }]
     assert processor["RecordPredictorFailure"]["Type"] == "Pass"
-    assert definition["States"]["RunPredictors"]["Next"] == "InitializeRIVolStatus"
+    assert definition["States"]["RunPredictors"]["Next"] == "SelectResourceRetries"
+    retry = definition["States"]["RetryResourceFailures"]
+    assert retry["Next"] == "InitializeRIVolStatus"
+    assert retry["ItemSelector"] == item_selector
+    assert retry["MaxConcurrency"] == 4
+    worker = retry["ItemProcessor"]["States"]["RetryRunHighMemoryPredictor"]
+    assert worker["TimeoutSeconds"] == 900 and "Retry" not in worker
     assert definition["States"]["RunPredictors"]["ItemsPath"] == (
         "$.predictor_dispatch.Payload.items"
     )
@@ -134,7 +140,7 @@ def test_high_memory_predictors_use_bounded_on_demand_task():
         {"Name": "PREDICTOR_EVENT_JSON", "Value.$": "States.JsonToString($)"}
     ]
     assert task["TimeoutSeconds"] == 900
-    assert task["Catch"][0]["Next"] == "RecordPredictorFailure"
+    assert task["Catch"][0]["Next"] == "RecordHighMemoryTaskFailure"
     assert "Retry" not in task  # one bounded attempt; exact failed groups can be repaired later
     assert states["CheckHighMemoryPredictorExit"]["Choices"] == [{
         "Variable": "$.ecs_result.Containers[0].ExitCode",
@@ -193,6 +199,7 @@ def test_availability_reconciliation_gates_alpha_on_potent_catalog():
         "mode": "reconcile",
         "preflight.$": "$.monthly_context.preflight",
         "predictor_results.$": "$.predictor_results",
+        "resource_retry_results.$": "$.resource_retry_results",
         "quality_migration.$": "$.monthly_context.quality_migration",
         "rivol_status.$": "$.rivol_status",
         "run_id.$": "$.monthly_context.run_id",
@@ -329,7 +336,7 @@ def test_preflight_stops_before_alpha_and_production_defaults_fail_closed():
     gate = states["CheckPortfolioPublication"]
     assert gate["Choices"][0] == {
         "BooleanEquals": True,
-        "Next": "RunPortfolioConstruction",
+        "Next": "CheckPortfolioBrokerSnapshot",
         "Variable": "$.monthly_context.production_enabled",
     }
     assert gate["Default"] == "MonthlyProductionDisabled"
@@ -400,7 +407,14 @@ def test_portfolio_exit_and_no_trade_execution_are_verified_before_success():
     )
     assert execution["alpha_sha256.$"] == "$.alpha_model_result.output_sha256"
     assert "live_execution_approved" not in execution
-    assert states["CheckExecutionDryRun"]["Choices"][0]["Next"] == "ResolveNextPaperOpen"
+    assert states["CheckExecutionDryRun"]["Choices"][0]["Next"] == "CheckNoOrderRehearsal"
+    route = states["CheckNoOrderRehearsal"]
+    assert route["Choices"][0]["Next"] == "NoOrderRehearsalComplete"
+    assert route["Choices"][0]["And"][-1] == {
+        "Variable": "$.rehearsal_no_orders", "BooleanEquals": True,
+    }
+    assert states["NoOrderRehearsalComplete"] == {"Type": "Succeed"}
+    assert route["Default"] == "ResolveNextPaperOpen"
     assert states["WaitForNextPaperOpen"]["TimestampPath"] == (
         "$.paper_open_result.Payload.next_market_open"
     )

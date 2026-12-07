@@ -18,6 +18,7 @@
           "mode": "reconcile",
           "preflight.$": "$.monthly_context.preflight",
           "predictor_results.$": "$.predictor_results",
+          "resource_retry_results.$": "$.resource_retry_results",
           "quality_migration.$": "$.monthly_context.quality_migration",
           "run_id.$": "$.monthly_context.run_id",
           "source_snapshot_key.$": "$.monthly_context.source_snapshot_key",
@@ -232,11 +233,42 @@
         {
           "Variable": "$.monthly_context.production_enabled",
           "BooleanEquals": true,
-          "Next": "RunPortfolioConstruction"
+          "Next": "CheckPortfolioBrokerSnapshot"
         }
       ],
       "Default": "MonthlyProductionDisabled",
       "Type": "Choice"
+    },
+    "CheckPortfolioBrokerSnapshot": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "arn:aws:lambda:us-east-1:954976294836:function:euclidean-predictor-availability",
+        "Payload": {
+          "mode": "portfolio_broker_readiness",
+          "as_of_month.$": "$.monthly_context.as_of_month"
+        }
+      },
+      "ResultPath": "$.portfolio_broker_readiness",
+      "Next": "RoutePortfolioBrokerReadiness"
+    },
+    "RoutePortfolioBrokerReadiness": {
+      "Type": "Choice",
+      "Choices": [
+        {"Variable": "$.portfolio_broker_readiness.Payload.statusCode", "NumericEquals": 200, "Next": "RunPortfolioConstruction"},
+        {"Variable": "$.portfolio_broker_readiness.Payload.statusCode", "NumericEquals": 202, "Next": "WaitForPortfolioBrokerSnapshot"}
+      ],
+      "Default": "PortfolioBrokerSnapshotBlocked"
+    },
+    "WaitForPortfolioBrokerSnapshot": {
+      "Type": "Wait",
+      "Seconds": 900,
+      "Next": "CheckPortfolioBrokerSnapshot"
+    },
+    "PortfolioBrokerSnapshotBlocked": {
+      "Type": "Fail",
+      "Error": "PortfolioBrokerSnapshotBlocked",
+      "CausePath": "$.portfolio_broker_readiness.Payload.reason"
     },
     "MonthlyProductionDisabled": {
       "Cause": "Monthly preflight was not requested and production publication is disabled.",
@@ -1277,7 +1309,7 @@
             {"Variable": "$.execution_dry_run_result.Payload.execution_status", "StringEquals": "ok"},
             {"Variable": "$.execution_dry_run_result.Payload.dry_run", "BooleanEquals": true}
           ],
-          "Next": "ResolveNextPaperOpen"
+          "Next": "CheckNoOrderRehearsal"
         }
       ],
       "Default": "ExecutionDryRunFailed"
@@ -1287,6 +1319,18 @@
       "Error": "ExecutionDryRunFailed",
       "Cause": "The pretrade no-order execution check did not pass."
     },
+    "CheckNoOrderRehearsal": {
+      "Type": "Choice",
+      "Choices": [{
+        "And": [
+          {"Variable": "$.rehearsal_no_orders", "IsPresent": true},
+          {"Variable": "$.rehearsal_no_orders", "BooleanEquals": true}
+        ],
+        "Next": "NoOrderRehearsalComplete"
+      }],
+      "Default": "ResolveNextPaperOpen"
+    },
+    "NoOrderRehearsalComplete": {"Type": "Succeed"},
     "ResolveNextPaperOpen": {
       "Type": "Task",
       "Resource": "arn:aws:states:::lambda:invoke",
@@ -1547,8 +1591,20 @@
             "TimeoutSeconds": 900,
             "Next": "CheckHighMemoryPredictorExit",
             "Catch": [
-              {"ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "RecordPredictorFailure"}
+              {"ErrorEquals": ["States.ALL"], "ResultPath": "$.failure", "Next": "RecordHighMemoryTaskFailure"}
             ]
+          },
+          "RecordHighMemoryTaskFailure": {
+            "End": true,
+            "Parameters": {
+              "as_of_month.$": "$.as_of_month",
+              "failure.$": "$.failure",
+              "predictor.$": "$.predictor",
+              "run_id.$": "$.run_id",
+              "status": "failed",
+              "function_name": "euclidean-monthly-predictor-high-memory"
+            },
+            "Type": "Pass"
           },
           "CheckHighMemoryPredictorExit": {
             "Type": "Choice",
@@ -1637,8 +1693,140 @@
       },
       "ItemsPath": "$.predictor_dispatch.Payload.items",
       "MaxConcurrency": 10,
-      "Next": "InitializeRIVolStatus",
+      "Next": "SelectResourceRetries",
       "ResultPath": "$.predictor_results",
+      "Type": "Map"
+    },
+    "SelectResourceRetries": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "arn:aws:lambda:us-east-1:954976294836:function:euclidean-predictor-availability",
+        "Payload": {
+          "mode": "select_resource_retries",
+          "items.$": "$.predictor_dispatch.Payload.items",
+          "results.$": "$.predictor_results",
+          "run_id.$": "$.monthly_context.run_id"
+        }
+      },
+      "ResultPath": "$.resource_retry_plan",
+      "Next": "RetryResourceFailures"
+    },
+    "RetryResourceFailures": {
+      "ItemSelector": {
+        "as_of_month.$": "$.monthly_context.as_of_month",
+        "preflight.$": "$.monthly_context.preflight",
+        "predictor.$": "$$.Map.Item.Value.predictor",
+        "quality_migration.$": "$.monthly_context.quality_migration",
+        "run_id.$": "$.monthly_context.run_id",
+        "signal_master_key.$": "$.signal_master_result.Payload.signal_master_key",
+        "signal_master_sha256.$": "$.signal_master_result.Payload.signal_master_sha256",
+        "source_snapshot_key.$": "$.monthly_context.source_snapshot_key",
+        "source_snapshot_sha256.$": "$.monthly_context.source_snapshot_sha256"
+      },
+      "ItemProcessor": {
+        "ProcessorConfig": {
+          "Mode": "INLINE"
+        },
+        "StartAt": "RetryRunHighMemoryPredictor",
+        "States": {
+          "RetryRunHighMemoryPredictor": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::ecs:runTask.sync",
+            "Parameters": {
+              "Cluster": "arn:aws:ecs:us-east-1:954976294836:cluster/euclidean-cluster",
+              "TaskDefinition": "euclidean-monthly-predictor-high-memory",
+              "LaunchType": "FARGATE",
+              "NetworkConfiguration": {
+                "AwsvpcConfiguration": {
+                  "AssignPublicIp": "ENABLED",
+                  "SecurityGroups": [
+                    "sg-010ca983e1744a0f9"
+                  ],
+                  "Subnets": [
+                    "subnet-0cb23cb16a893e69b",
+                    "subnet-0c7d5564c847ec3b9"
+                  ]
+                }
+              },
+              "Overrides": {
+                "ContainerOverrides": [
+                  {
+                    "Name": "monthly-predictor-high-memory",
+                    "Environment": [
+                      {
+                        "Name": "PREDICTOR_EVENT_JSON",
+                        "Value.$": "States.JsonToString($)"
+                      }
+                    ]
+                  }
+                ]
+              }
+            },
+            "ResultPath": "$.ecs_result",
+            "TimeoutSeconds": 900,
+            "Next": "RetryCheckHighMemoryPredictorExit",
+            "Catch": [
+              {
+                "ErrorEquals": [
+                  "States.ALL"
+                ],
+                "ResultPath": "$.failure",
+                "Next": "RetryRecordHighMemoryTaskFailure"
+              }
+            ]
+          },
+          "RetryCheckHighMemoryPredictorExit": {
+            "Type": "Choice",
+            "Choices": [
+              {
+                "Variable": "$.ecs_result.Containers[0].ExitCode",
+                "NumericEquals": 0,
+                "Next": "RetryHighMemoryPredictorComplete"
+              }
+            ],
+            "Default": "RetryRecordHighMemoryPredictorFailure"
+          },
+          "RetryHighMemoryPredictorComplete": {
+            "Type": "Pass",
+            "Parameters": {
+              "as_of_month.$": "$.as_of_month",
+              "predictor.$": "$.predictor",
+              "run_id.$": "$.run_id",
+              "status": "success"
+            },
+            "End": true
+          },
+          "RetryRecordHighMemoryPredictorFailure": {
+            "Type": "Pass",
+            "Parameters": {
+              "as_of_month.$": "$.as_of_month",
+              "predictor.$": "$.predictor",
+              "run_id.$": "$.run_id",
+              "status": "failed",
+              "function_name": "euclidean-monthly-predictor-high-memory",
+              "failure.$": "$.ecs_result"
+            },
+            "End": true
+          },
+          "RetryRecordHighMemoryTaskFailure": {
+            "End": true,
+            "Parameters": {
+              "as_of_month.$": "$.as_of_month",
+              "failure.$": "$.failure",
+              "predictor.$": "$.predictor",
+              "run_id.$": "$.run_id",
+              "status": "failed",
+              "function_name": "euclidean-monthly-predictor-high-memory"
+            },
+            "Type": "Pass"
+          }
+        }
+      },
+      "ItemsPath": "$.resource_retry_plan.Payload.items",
+      "MaxConcurrency": 4,
+      "Next": "InitializeRIVolStatus",
+      "ResultPath": "$.resource_retry_results",
       "Type": "Map"
     },
     "RunSignalMaster": {
