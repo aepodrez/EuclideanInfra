@@ -235,7 +235,7 @@ def test_availability_reconciliation_gates_alpha_on_potent_catalog():
         {
             "Variable": "$.predictor_availability_result.Payload.status",
             "StringEquals": "deferred_dependency",
-            "Next": "PredictorAvailabilityDeferred",
+            "Next": "CheckPredictorReceiptDeadline",
         },
     ]
     service_errors = [
@@ -427,4 +427,26 @@ def test_portfolio_exit_and_no_trade_execution_are_verified_before_success():
     )
     assert states["CheckPaperReconciliation"]["Choices"][1]["Next"] == (
         "WaitForPaperFills"
+    )
+
+
+def test_deferred_predictor_receipts_reconcile_only_until_monthly_deadline():
+    states = _definition()["States"]
+    check = states["CheckPredictorReceiptDeadline"]
+    assert check["Choices"] == [{
+        "Variable": "$$.State.EnteredTime",
+        "TimestampLessThanPath": "$.monthly_context.deadline",
+        "Next": "WaitForPredictorReceipts",
+    }]
+    assert check["Default"] == "PredictorAvailabilityDeferred"
+    assert states["WaitForPredictorReceipts"] == {
+        "Type": "Wait", "Seconds": 900, "Next": "CheckPredictorReceiptResumeDeadline",
+    }
+    assert states["CheckPredictorReceiptResumeDeadline"]["Choices"] == [{
+        "Variable": "$$.State.EnteredTime",
+        "TimestampLessThanPath": "$.monthly_context.deadline",
+        "Next": "BuildPredictorAvailability",
+    }]
+    assert states[check["Default"]]["CausePath"] == (
+        "States.JsonToString($.predictor_availability_result.Payload)"
     )
