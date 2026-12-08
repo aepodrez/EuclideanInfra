@@ -55,7 +55,7 @@
         {
           "Variable": "$.predictor_availability_result.Payload.status",
           "StringEquals": "deferred_dependency",
-          "Next": "PredictorAvailabilityDeferred"
+          "Next": "CheckPredictorReceiptDeadline"
         },
         {
           "And": [
@@ -108,8 +108,33 @@
       "Error": "PredictorAvailabilityTerminalFailure",
       "Type": "Fail"
     },
+    "CheckPredictorReceiptDeadline": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$$.State.EnteredTime",
+          "TimestampLessThanPath": "$.monthly_context.deadline",
+          "Next": "WaitForPredictorReceipts"
+        }
+      ],
+      "Default": "PredictorAvailabilityDeferred"
+    },
+    "WaitForPredictorReceipts": {
+      "Type": "Wait",
+      "Seconds": 900,
+      "Next": "CheckPredictorReceiptResumeDeadline"
+    },
+    "CheckPredictorReceiptResumeDeadline": {
+      "Type": "Choice",
+      "Choices": [{
+        "Variable": "$$.State.EnteredTime",
+        "TimestampLessThanPath": "$.monthly_context.deadline",
+        "Next": "BuildPredictorAvailability"
+      }],
+      "Default": "PredictorAvailabilityDeferred"
+    },
     "PredictorAvailabilityDeferred": {
-      "Cause": "Predictor availability is waiting for missing producer receipts.",
+      "CausePath": "States.JsonToString($.predictor_availability_result.Payload)",
       "Error": "PredictorAvailabilityDeferred",
       "Type": "Fail"
     },
