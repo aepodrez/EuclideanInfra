@@ -5,18 +5,17 @@ name: Deploy (CDK)
 # or Lambda code to build, just `cdk deploy`.
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
 
 permissions:
-  id-token: write
   contents: read
 
 env:
   AWS_REGION: ${{ secrets.AWS_REGION || vars.AWS_REGION || 'us-east-1' }}
-  AWS_ROLE_TO_ASSUME: ${{ secrets.AWS_ROLE_TO_ASSUME }}
-  AWS_ACCESS_KEY_ID_INPUT: ${{ secrets.AWS_ACCESS_KEY_ID }}
 
 jobs:
   test:
@@ -31,12 +30,21 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt pytest
-          PYTHONPATH="$GITHUB_WORKSPACE" python -m pytest -q ../tests
           npx --yes aws-cdk@2 synth
+          PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$GITHUB_WORKSPACE" \
+            EUCLIDEAN_TEST_SYNTHESIZED_TEMPLATE="$PWD/cdk.out/EuclideanInfra.template.json" \
+            python -m pytest -q -p no:cacheprovider ../tests
 
   deploy:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     needs: test
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_ROLE_TO_ASSUME: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+      AWS_ACCESS_KEY_ID_INPUT: ${{ secrets.AWS_ACCESS_KEY_ID }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -51,6 +59,7 @@ jobs:
           [[ "$message" == *'[scoped-storage-footprint]'* ]] && scopes=$((scopes + 1))
           [[ "$message" == *'[scoped-ibes-eps]'* ]] && scopes=$((scopes + 1))
           [[ "$message" == *'[scoped-month-end-hardening]'* ]] && scopes=$((scopes + 1))
+          [[ "$message" == *'[scoped-predictor-dispatch]'* ]] && scopes=$((scopes + 1))
           if [[ "$scopes" -gt 1 ]]; then
             echo 'Conflicting deployment scopes' >&2
             exit 1
@@ -162,3 +171,13 @@ jobs:
           test "$(aws lambda get-function-configuration \
             --function-name euclidean-storage-footprint-reporter \
             --query MemorySize --output text)" = 1536
+
+      - name: Deploy scoped predictor dispatch payload
+        if: ${{ contains(github.event.head_commit.message, '[scoped-predictor-dispatch]') }}
+        working-directory: infra
+        env:
+          CDK_DEFAULT_ACCOUNT: "954976294836"
+          CDK_DEFAULT_REGION: ${{ env.AWS_REGION }}
+        run: |
+          npx --yes aws-cdk@2 synth
+          python tools/deploy_scoped_monthly.py --scope predictor-dispatch --sha "$GITHUB_SHA" --execute

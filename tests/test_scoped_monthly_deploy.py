@@ -1,6 +1,7 @@
 """The month-end release must not carry unrelated infrastructure drift."""
 
 import copy
+import json
 import sys
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "infra" / "tools"))
 import deploy_scoped_monthly
 from deploy_scoped_monthly import HIGH_MEMORY_TASK_ARN, scoped_ibes_template, scoped_template
+from deploy_scoped_monthly import scoped_predictor_dispatch_template
 
 
 def _templates():
@@ -83,6 +85,43 @@ def test_scoped_template_accepts_pipeline_only_revision_after_iam_cutover():
     result = scoped_template(current, candidate)
     assert result["Resources"]["Pipeline"]["Properties"]["DefinitionString"] == "new"
     assert result["Resources"]["StepFunctionRoleC4BAB6F8"] == current["Resources"]["StepFunctionRoleC4BAB6F8"]
+
+
+def _dispatch_templates():
+    current, candidate = _templates()
+    definition = {"States": {"FilterCompletedPredictors": {
+        "Parameters": {"Payload": {"mode": "dispatch"}},
+    }}}
+    current["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = json.dumps(definition)
+    definition["States"]["FilterCompletedPredictors"]["Parameters"]["Payload"][
+        "quality_migration.$"
+    ] = "$.monthly_context.quality_migration"
+    candidate["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = json.dumps(definition)
+    return current, candidate
+
+
+def test_predictor_dispatch_scope_copies_only_the_mapping_and_rolls_back():
+    current, candidate = _dispatch_templates()
+    released = scoped_predictor_dispatch_template(current, candidate)
+    assert released["Resources"]["Pipeline"] == candidate["Resources"]["Pipeline"]
+    assert released["Resources"]["StepFunctionRoleC4BAB6F8"] == current["Resources"]["StepFunctionRoleC4BAB6F8"]
+    assert released["Resources"]["UnrelatedRetention"] == current["Resources"]["UnrelatedRetention"]
+    assert scoped_predictor_dispatch_template(released, candidate) == released
+    assert scoped_predictor_dispatch_template(released, current) == current
+
+
+@pytest.mark.parametrize("field,value,expected_error", [
+    ("quality_migration.$", "$.quality_migration", "Unexpected predictor dispatch migration mapping"),
+    ("mode", "reconcile", "changes ASL beyond its migration mapping"),
+])
+def test_predictor_dispatch_scope_rejects_other_asl_changes(field, value, expected_error):
+    current, candidate = _dispatch_templates()
+    properties = candidate["Resources"]["Pipeline"]["Properties"]
+    definition = json.loads(properties["DefinitionString"])
+    definition["States"]["FilterCompletedPredictors"]["Parameters"]["Payload"][field] = value
+    properties["DefinitionString"] = json.dumps(definition)
+    with pytest.raises(RuntimeError, match=expected_error):
+        scoped_predictor_dispatch_template(current, candidate)
 
 
 def test_scoped_release_uses_existing_cdk_deploy_role(monkeypatch):

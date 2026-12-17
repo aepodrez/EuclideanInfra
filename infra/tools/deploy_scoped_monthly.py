@@ -32,6 +32,9 @@ RESOURCE_PROPERTIES = {
     "Pipeline": "DefinitionString",
     "StepFunctionRoleC4BAB6F8": "Policies",
 }
+PREDICTOR_DISPATCH_PROPERTIES = {"Pipeline": {"DefinitionString"}}
+DISPATCH_MIGRATION_FIELD = "quality_migration.$"
+DISPATCH_MIGRATION_VALUE = "$.monthly_context.quality_migration"
 IBES_PROPERTIES = {
     "IbesEpsRule": {"Description", "Targets"},
     "IbesEpsEventsRoleA176D860": {"Policies"},
@@ -134,11 +137,43 @@ def scoped_ibes_template(current: dict, synthesized: dict) -> dict:
     return result
 
 
+def scoped_predictor_dispatch_template(current: dict, synthesized: dict) -> dict:
+    """Allow only the dispatch migration binding, in either rollout direction."""
+    old = current["Resources"]["Pipeline"]
+    new = synthesized["Resources"]["Pipeline"]
+    if old["Type"] != new["Type"] or old["Type"] != "AWS::StepFunctions::StateMachine":
+        raise RuntimeError("Predictor dispatch release changes Pipeline resource type")
+    old_definition = json.loads(old["Properties"]["DefinitionString"])
+    new_definition = json.loads(new["Properties"]["DefinitionString"])
+
+    def remove_reviewed_mapping(definition: dict) -> None:
+        payload = definition["States"]["FilterCompletedPredictors"]["Parameters"]["Payload"]
+        if DISPATCH_MIGRATION_FIELD in payload:
+            if payload.pop(DISPATCH_MIGRATION_FIELD) != DISPATCH_MIGRATION_VALUE:
+                raise RuntimeError("Unexpected predictor dispatch migration mapping")
+
+    same_definition = old_definition == new_definition
+    remove_reviewed_mapping(old_definition)
+    remove_reviewed_mapping(new_definition)
+    if old_definition != new_definition:
+        raise RuntimeError("Predictor dispatch release changes ASL beyond its migration mapping")
+    result = copy.deepcopy(current)
+    if not same_definition:
+        result["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = (
+            new["Properties"]["DefinitionString"]
+        )
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
     parser.add_argument("--execute", action="store_true")
-    parser.add_argument("--scope", choices=("monthly-readiness", "ibes-eps", "month-end-hardening"), default="monthly-readiness")
+    parser.add_argument(
+        "--scope",
+        choices=("monthly-readiness", "ibes-eps", "month-end-hardening", "predictor-dispatch"),
+        default="monthly-readiness",
+    )
     parser.add_argument(
         "--synthesized-template",
         type=Path,
@@ -159,12 +194,18 @@ def main() -> None:
     cfn = deployment.client("cloudformation")
     current = _template(cfn.get_template(StackName=STACK, TemplateStage="Processed")["TemplateBody"])
     synthesized = json.loads(args.synthesized_template.read_text(encoding="utf-8"))
-    ibes = args.scope == "ibes-eps"
-    released = IBES_PROPERTIES if ibes else {key: {value} for key, value in RESOURCE_PROPERTIES.items()}
-    desired = (scoped_ibes_template if ibes else scoped_template)(current, synthesized)
-    if args.scope == "month-end-hardening":
-        desired = scoped_ibes_template(desired, synthesized)
-        released = {**released, **IBES_PROPERTIES}
+    if args.scope == "predictor-dispatch":
+        released = PREDICTOR_DISPATCH_PROPERTIES
+        desired = scoped_predictor_dispatch_template(current, synthesized)
+    elif args.scope == "ibes-eps":
+        released = IBES_PROPERTIES
+        desired = scoped_ibes_template(current, synthesized)
+    else:
+        released = {key: {value} for key, value in RESOURCE_PROPERTIES.items()}
+        desired = scoped_template(current, synthesized)
+        if args.scope == "month-end-hardening":
+            desired = scoped_ibes_template(desired, synthesized)
+            released = {**released, **IBES_PROPERTIES}
     body = json.dumps(desired, sort_keys=True, separators=(",", ":")).encode("utf-8")
     digest = hashlib.sha256(body).hexdigest()
     print(f"Scoped {args.scope} template sha256={digest}; resources={sorted(released)}")
