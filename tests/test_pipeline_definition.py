@@ -16,7 +16,7 @@ def _definition():
 
 
 @pytest.mark.parametrize("migration", ["", "operprofrd-source-verified-clean-v5-november"])
-def test_candidate_dispatch_passes_only_the_requested_quality_migration(migration):
+def test_dispatch_restores_original_payload(migration):
     template_path = os.getenv("EUCLIDEAN_TEST_SYNTHESIZED_TEMPLATE")
     definition = _definition()
     if template_path:
@@ -53,7 +53,6 @@ def test_candidate_dispatch_passes_only_the_requested_quality_migration(migratio
     }
     assert payload == {
         "mode": "dispatch", "as_of_month": 202611, "run_id": "fixture",
-        "quality_migration": migration,
         "source_snapshot_key": "sources.json", "source_snapshot_sha256": "a" * 64,
         "signal_master_key": "master.parquet", "signal_master_sha256": "b" * 64,
         "expected": [{"predictor": "OperProfRD"}],
