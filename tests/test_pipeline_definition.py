@@ -1,5 +1,8 @@
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 
 DEFINITION = Path(__file__).parents[1] / "infra" / "assets" / "pipeline_definition.json"
@@ -10,6 +13,51 @@ INFRA_STACK = (
 
 def _definition():
     return json.loads(DEFINITION.read_text())
+
+
+@pytest.mark.parametrize("migration", ["", "operprofrd-source-verified-clean-v5-november"])
+def test_candidate_dispatch_passes_only_the_requested_quality_migration(migration):
+    template_path = os.getenv("EUCLIDEAN_TEST_SYNTHESIZED_TEMPLATE")
+    definition = _definition()
+    if template_path:
+        template = json.loads(Path(template_path).read_text())
+        definition = json.loads(template["Resources"]["Pipeline"]["Properties"]["DefinitionString"])
+        assert definition == _definition()
+
+    states = definition["States"]
+    monthly = states["ResolveMonthlyContext"]
+    assert monthly["ResultPath"] == "$.monthly_context"
+    assert monthly["ResultSelector"]["quality_migration.$"] == "$.Payload.quality_migration"
+    template = states["FilterCompletedPredictors"]["Parameters"]["Payload"]
+    context = {
+        "monthly_context": {
+            "as_of_month": 202611, "run_id": "fixture", "quality_migration": migration,
+            "source_snapshot_key": "sources.json", "source_snapshot_sha256": "a" * 64,
+        },
+        "signal_master_result": {"Payload": {
+            "signal_master_key": "master.parquet", "signal_master_sha256": "b" * 64,
+        }},
+        "predictors": [{"predictor": "OperProfRD"}],
+    }
+
+    def resolve(path):
+        assert path.startswith("$.")
+        value = context
+        for field in path.removeprefix("$.").split("."):
+            value = value[field]
+        return value
+
+    payload = {
+        field.removesuffix(".$"): resolve(value) if field.endswith(".$") else value
+        for field, value in template.items()
+    }
+    assert payload == {
+        "mode": "dispatch", "as_of_month": 202611, "run_id": "fixture",
+        "quality_migration": migration,
+        "source_snapshot_key": "sources.json", "source_snapshot_sha256": "a" * 64,
+        "signal_master_key": "master.parquet", "signal_master_sha256": "b" * 64,
+        "expected": [{"predictor": "OperProfRD"}],
+    }
 
 
 def test_ibes_refresh_role_can_pass_the_scoped_refinitiv_runtime_role():
