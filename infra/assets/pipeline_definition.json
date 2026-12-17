@@ -1056,6 +1056,7 @@
           "mode": "dispatch",
           "as_of_month.$": "$.monthly_context.as_of_month",
           "run_id.$": "$.monthly_context.run_id",
+          "quality_migration.$": "$.monthly_context.quality_migration",
           "source_snapshot_key.$": "$.monthly_context.source_snapshot_key",
           "source_snapshot_sha256.$": "$.monthly_context.source_snapshot_sha256",
           "signal_master_key.$": "$.signal_master_result.Payload.signal_master_key",
