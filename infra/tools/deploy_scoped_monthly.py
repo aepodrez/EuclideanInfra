@@ -38,6 +38,34 @@ ALPHA_INPUT_PINNING_FIELDS = {
     "classification_manifest_sha256.$": "$.signal_master_result.Payload.manifest_sha256",
     "predictor_availability_manifest_sha256.$": "$.predictor_availability_result.Payload.manifest_sha256",
 }
+ALPHA_RECEIPT_PROPERTIES = {"Pipeline": {"DefinitionString"}}
+ALPHA_RECEIPT_SELECTOR = {
+    "consumption_receipt_key.$": "$.Payload.consumption_receipt_key",
+    "consumption_receipt_sha256.$": "$.Payload.consumption_receipt_sha256",
+}
+ALPHA_RECEIPT_LEGACY_CONDITIONS = [
+    {"NumericEquals": 200, "Variable": "$.alpha_model_result.statusCode"},
+    {"BooleanEquals": False, "Variable": "$.alpha_model_result.used_fallback"},
+    {"NumericGreaterThan": 0, "Variable": "$.alpha_model_result.row_count"},
+    {"NumericEqualsPath": "$.monthly_context.as_of_month", "Variable": "$.alpha_model_result.as_of_month"},
+    {"StringEqualsPath": "$.predictor_availability_result.Payload.output_sha256",
+     "Variable": "$.alpha_model_result.predictor_availability_sha256"},
+    {"IsPresent": True, "Variable": "$.alpha_model_result.output_sha256"},
+]
+ALPHA_RECEIPT_CONDITION = '''{% (
+  $r := $states.input.alpha_model_result;
+  $ctx := $states.input.monthly_context;
+  $c := $states.input.predictor_availability_result.Payload;
+  $type($r.statusCode) = "number" and $r.statusCode = 200 and
+  $type($r.used_fallback) = "boolean" and $r.used_fallback = false and
+  ($type($r.row_count) = "number" ? $r.row_count > 0 : false) and
+  $type($r.as_of_month) = "number" and $type($ctx.as_of_month) = "number" and $r.as_of_month = $ctx.as_of_month and
+  $type($r.predictor_availability_sha256) = "string" and $type($c.output_sha256) = "string" and $r.predictor_availability_sha256 = $c.output_sha256 and
+  $exists($r.output_sha256) and
+  ($type($ctx.run_id) = "string" ? $length($ctx.run_id) > 0 : false) and
+  ($type($r.consumption_receipt_key) = "string" and $type($ctx.run_id) = "string" ? $r.consumption_receipt_key = ("alpha-model/runs/" & $ctx.run_id & "/consumption-receipt.json") : false) and
+  ($type($r.consumption_receipt_sha256) = "string" ? $length($r.consumption_receipt_sha256) = 64 and $contains($r.consumption_receipt_sha256, /^[0-9a-f]{64}$/) : false)
+) %}'''
 DISPATCH_MIGRATION_FIELD = "quality_migration.$"
 DISPATCH_MIGRATION_VALUE = "$.monthly_context.quality_migration"
 IBES_PROPERTIES = {
@@ -193,13 +221,54 @@ def scoped_alpha_input_pinning_template(current: dict, synthesized: dict) -> dic
     return result
 
 
+
+def scoped_alpha_receipt_template(current: dict, synthesized: dict) -> dict:
+    """Only release or roll back the reviewed Alpha result selector and gate."""
+    old = current["Resources"]["Pipeline"]
+    new = synthesized["Resources"]["Pipeline"]
+    if old["Type"] != new["Type"] or old["Type"] != "AWS::StepFunctions::StateMachine":
+        raise RuntimeError("Alpha receipt release changes Pipeline resource type")
+    old_definition = json.loads(old["Properties"]["DefinitionString"])
+    new_definition = json.loads(new["Properties"]["DefinitionString"])
+
+    def normalize(definition: dict) -> None:
+        selectors = definition["States"]["RunAlphaModel"]["ResultSelector"]
+        gate = definition["States"]["CheckAlphaModelResult"]
+        choice = gate["Choices"][0]
+        if len(gate["Choices"]) != 1:
+            raise RuntimeError("Unexpected Alpha receipt gate choices")
+        enabled = gate.get("QueryLanguage") == "JSONata"
+        if enabled:
+            if choice.get("Condition") != ALPHA_RECEIPT_CONDITION or "And" in choice:
+                raise RuntimeError("Unexpected Alpha receipt condition")
+            for field, value in ALPHA_RECEIPT_SELECTOR.items():
+                if selectors.pop(field, None) != value:
+                    raise RuntimeError("Unexpected Alpha receipt result mapping")
+            gate.pop("QueryLanguage")
+            choice.pop("Condition")
+            choice["And"] = ALPHA_RECEIPT_LEGACY_CONDITIONS
+        elif ("QueryLanguage" in gate or "Condition" in choice
+              or choice.get("And") != ALPHA_RECEIPT_LEGACY_CONDITIONS
+              or ALPHA_RECEIPT_SELECTOR.keys() & selectors.keys()):
+            raise RuntimeError("Unexpected legacy Alpha result gate")
+
+    same_definition = old_definition == new_definition
+    normalize(old_definition)
+    normalize(new_definition)
+    if old_definition != new_definition:
+        raise RuntimeError("Alpha receipt release changes ASL outside the reviewed receipt gate")
+    result = copy.deepcopy(current)
+    if not same_definition:
+        result["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = new["Properties"]["DefinitionString"]
+    return result
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument(
         "--scope",
-        choices=("monthly-readiness", "ibes-eps", "month-end-hardening", "predictor-dispatch", "alpha-input-pinning"),
+        choices=("monthly-readiness", "ibes-eps", "month-end-hardening", "predictor-dispatch", "alpha-input-pinning", "alpha-receipt"),
         default="monthly-readiness",
     )
     parser.add_argument(
@@ -228,6 +297,9 @@ def main() -> None:
     elif args.scope == "alpha-input-pinning":
         released = ALPHA_INPUT_PINNING_PROPERTIES
         desired = scoped_alpha_input_pinning_template(current, synthesized)
+    elif args.scope == "alpha-receipt":
+        released = ALPHA_RECEIPT_PROPERTIES
+        desired = scoped_alpha_receipt_template(current, synthesized)
     elif args.scope == "ibes-eps":
         released = IBES_PROPERTIES
         desired = scoped_ibes_template(current, synthesized)

@@ -162,3 +162,50 @@ def test_alpha_manifest_scope_releases_only_two_exact_mappings():
         candidate["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = json.dumps(wrong)
         with pytest.raises(RuntimeError, match="changes ASL beyond"):
             scoped_alpha_input_pinning_template(current, candidate)
+
+
+
+def _alpha_receipt_templates():
+    current, candidate = _templates()
+    path = Path(__file__).parents[1] / "infra/assets/pipeline_definition.json"
+    new = json.loads(path.read_text())
+    old = copy.deepcopy(new)
+    for field in deploy_scoped_monthly.ALPHA_RECEIPT_SELECTOR:
+        old["States"]["RunAlphaModel"]["ResultSelector"].pop(field)
+    gate = old["States"]["CheckAlphaModelResult"]
+    gate.pop("QueryLanguage")
+    gate["Choices"][0].pop("Condition")
+    gate["Choices"][0]["And"] = deploy_scoped_monthly.ALPHA_RECEIPT_LEGACY_CONDITIONS
+    current["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = json.dumps(old)
+    candidate["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = json.dumps(new)
+    return current, candidate
+
+
+def test_alpha_receipt_scope_preserves_all_unrelated_resources_and_supports_exact_rollback():
+    current, candidate = _alpha_receipt_templates()
+    scoped = deploy_scoped_monthly.scoped_alpha_receipt_template
+    released = scoped(current, candidate)
+    expected = copy.deepcopy(current)
+    expected["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = candidate["Resources"]["Pipeline"]["Properties"]["DefinitionString"]
+    assert released == expected
+    assert scoped(released, candidate) == released
+    assert scoped(released, current) == current
+
+
+@pytest.mark.parametrize("field", ["mapping", "condition", "other_choice", "portfolio_control"])
+def test_alpha_receipt_scope_rejects_drift(field):
+    current, candidate = _alpha_receipt_templates()
+    properties = candidate["Resources"]["Pipeline"]["Properties"]
+    definition = json.loads(properties["DefinitionString"])
+    states = definition["States"]
+    if field == "mapping":
+        states["RunAlphaModel"]["ResultSelector"]["consumption_receipt_sha256.$"] = "$.Payload.output_sha256"
+    elif field == "condition":
+        states["CheckAlphaModelResult"]["Choices"][0]["Condition"] = "{% true %}"
+    elif field == "other_choice":
+        states["CheckAlphaModelResult"]["Choices"].append({"Condition": "{% true %}", "Next": "CheckPortfolioPublication"})
+    else:
+        states["CheckAlphaModelResult"]["Choices"][0]["Next"] = "RunPortfolioConstruction"
+    properties["DefinitionString"] = json.dumps(definition)
+    with pytest.raises(RuntimeError, match="Alpha receipt"):
+        deploy_scoped_monthly.scoped_alpha_receipt_template(current, candidate)
