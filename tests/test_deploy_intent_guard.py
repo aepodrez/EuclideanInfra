@@ -22,3 +22,4 @@ def test_predictor_dispatch_pull_request_only_tests_the_scoped_change():
     assert "if: github.ref == 'refs/heads/main' && " in deploy_job
     assert "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')" in deploy_job
     assert "--scope predictor-dispatch --sha" in deploy_job
+    assert "--scope alpha-input-pinning --sha" in deploy_job
