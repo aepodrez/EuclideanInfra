@@ -10,7 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parents[1] / "infra" / "tools"))
 import deploy_scoped_monthly
 from deploy_scoped_monthly import HIGH_MEMORY_TASK_ARN, scoped_ibes_template, scoped_template
-from deploy_scoped_monthly import scoped_predictor_dispatch_template
+from deploy_scoped_monthly import scoped_predictor_dispatch_template, scoped_alpha_input_pinning_template, ALPHA_INPUT_PINNING_FIELDS
 
 
 def _templates():
@@ -142,3 +142,23 @@ def test_scoped_release_uses_existing_cdk_deploy_role(monkeypatch):
         "RoleSessionName": "ScopedMonthlyRelease",
     }]
     assert session["aws_access_key_id"] == "a"
+
+
+def test_alpha_manifest_scope_releases_only_two_exact_mappings():
+    current, candidate = _templates()
+    old = {"States": {"RunAlphaModel": {"Parameters": {"Payload": {"output_key": "unchanged"}}}}}
+    new = copy.deepcopy(old)
+    new["States"]["RunAlphaModel"]["Parameters"]["Payload"].update(ALPHA_INPUT_PINNING_FIELDS)
+    current["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = json.dumps(old)
+    candidate["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = json.dumps(new)
+    released = scoped_alpha_input_pinning_template(current, candidate)
+    expected = copy.deepcopy(current)
+    expected["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = json.dumps(new)
+    assert released == expected
+    assert scoped_alpha_input_pinning_template(released, candidate) == released
+    for field in (*ALPHA_INPUT_PINNING_FIELDS, "output_key"):
+        wrong = copy.deepcopy(new)
+        wrong["States"]["RunAlphaModel"]["Parameters"]["Payload"][field] = "unexpected"
+        candidate["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = json.dumps(wrong)
+        with pytest.raises(RuntimeError, match="changes ASL beyond"):
+            scoped_alpha_input_pinning_template(current, candidate)

@@ -60,6 +60,7 @@ jobs:
           [[ "$message" == *'[scoped-ibes-eps]'* ]] && scopes=$((scopes + 1))
           [[ "$message" == *'[scoped-month-end-hardening]'* ]] && scopes=$((scopes + 1))
           [[ "$message" == *'[scoped-predictor-dispatch]'* ]] && scopes=$((scopes + 1))
+          [[ "$message" == *'[scoped-alpha-input-pinning]'* ]] && scopes=$((scopes + 1))
           if [[ "$scopes" -gt 1 ]]; then
             echo 'Conflicting deployment scopes' >&2
             exit 1
@@ -181,3 +182,13 @@ jobs:
         run: |
           npx --yes aws-cdk@2 synth
           python tools/deploy_scoped_monthly.py --scope predictor-dispatch --sha "$GITHUB_SHA" --execute
+
+      - name: Deploy scoped Alpha input manifest mapping
+        if: ${{ contains(github.event.head_commit.message, '[scoped-alpha-input-pinning]') }}
+        working-directory: infra
+        env:
+          CDK_DEFAULT_ACCOUNT: "954976294836"
+          CDK_DEFAULT_REGION: ${{ env.AWS_REGION }}
+        run: |
+          npx --yes aws-cdk@2 synth
+          python tools/deploy_scoped_monthly.py --scope alpha-input-pinning --sha "$GITHUB_SHA" --execute

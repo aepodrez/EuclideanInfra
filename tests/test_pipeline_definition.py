@@ -312,6 +312,8 @@ def test_monthly_context_is_resolved_once_and_pins_alpha_catalog():
     ] == "$.predictor_results"
     alpha = states["RunAlphaModel"]["Parameters"]["Payload"]
     assert alpha["as_of_month.$"] == "$.monthly_context.as_of_month"
+    assert alpha["classification_manifest_sha256.$"] == "$.signal_master_result.Payload.manifest_sha256"
+    assert alpha["predictor_availability_manifest_sha256.$"] == "$.predictor_availability_result.Payload.manifest_sha256"
     assert alpha["classification_registry_key.$"] == (
         "$.signal_master_result.Payload.classification_registry_key"
     )

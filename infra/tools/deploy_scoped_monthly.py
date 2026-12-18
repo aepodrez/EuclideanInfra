@@ -33,6 +33,11 @@ RESOURCE_PROPERTIES = {
     "StepFunctionRoleC4BAB6F8": "Policies",
 }
 PREDICTOR_DISPATCH_PROPERTIES = {"Pipeline": {"DefinitionString"}}
+ALPHA_INPUT_PINNING_PROPERTIES = {"Pipeline": {"DefinitionString"}}
+ALPHA_INPUT_PINNING_FIELDS = {
+    "classification_manifest_sha256.$": "$.signal_master_result.Payload.manifest_sha256",
+    "predictor_availability_manifest_sha256.$": "$.predictor_availability_result.Payload.manifest_sha256",
+}
 DISPATCH_MIGRATION_FIELD = "quality_migration.$"
 DISPATCH_MIGRATION_VALUE = "$.monthly_context.quality_migration"
 IBES_PROPERTIES = {
@@ -165,13 +170,36 @@ def scoped_predictor_dispatch_template(current: dict, synthesized: dict) -> dict
     return result
 
 
+
+def scoped_alpha_input_pinning_template(current: dict, synthesized: dict) -> dict:
+    """Only propagate the two verified manifest hashes into the Alpha call."""
+    old = current["Resources"]["Pipeline"]
+    new = synthesized["Resources"]["Pipeline"]
+    if old["Type"] != new["Type"] or old["Type"] != "AWS::StepFunctions::StateMachine":
+        raise RuntimeError("Alpha input pinning changes Pipeline resource type")
+    old_definition = json.loads(old["Properties"]["DefinitionString"])
+    new_definition = json.loads(new["Properties"]["DefinitionString"])
+    expected = copy.deepcopy(old_definition)
+    payload = expected["States"]["RunAlphaModel"]["Parameters"]["Payload"]
+    for field, value in ALPHA_INPUT_PINNING_FIELDS.items():
+        if field in payload and payload[field] != value:
+            raise RuntimeError("Unexpected existing Alpha manifest mapping")
+        payload[field] = value
+    if expected != new_definition:
+        raise RuntimeError("Alpha input pinning release changes ASL beyond its two manifest mappings")
+    result = copy.deepcopy(current)
+    if expected != old_definition:
+        result["Resources"]["Pipeline"]["Properties"]["DefinitionString"] = new["Properties"]["DefinitionString"]
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--sha", required=True)
     parser.add_argument("--execute", action="store_true")
     parser.add_argument(
         "--scope",
-        choices=("monthly-readiness", "ibes-eps", "month-end-hardening", "predictor-dispatch"),
+        choices=("monthly-readiness", "ibes-eps", "month-end-hardening", "predictor-dispatch", "alpha-input-pinning"),
         default="monthly-readiness",
     )
     parser.add_argument(
@@ -197,6 +225,9 @@ def main() -> None:
     if args.scope == "predictor-dispatch":
         released = PREDICTOR_DISPATCH_PROPERTIES
         desired = scoped_predictor_dispatch_template(current, synthesized)
+    elif args.scope == "alpha-input-pinning":
+        released = ALPHA_INPUT_PINNING_PROPERTIES
+        desired = scoped_alpha_input_pinning_template(current, synthesized)
     elif args.scope == "ibes-eps":
         released = IBES_PROPERTIES
         desired = scoped_ibes_template(current, synthesized)
