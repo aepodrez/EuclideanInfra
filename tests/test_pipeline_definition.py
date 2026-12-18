@@ -328,24 +328,69 @@ def test_monthly_context_is_resolved_once_and_pins_alpha_catalog():
     assert alpha["universe_sha256.$"] == "$.monthly_context.portfolio_inputs.universe.sha256"
 
 
-def test_alpha_gate_requires_exact_month_and_catalog_hash():
-    conditions = _definition()["States"]["CheckAlphaModelResult"]["Choices"][0]["And"]
-
-    assert {
-        (item.get("Variable"), item.get("NumericEqualsPath"), item.get("StringEqualsPath"))
-        for item in conditions
-    } >= {
-        (
-            "$.alpha_model_result.as_of_month",
-            "$.monthly_context.as_of_month",
-            None,
-        ),
-        (
-            "$.alpha_model_result.predictor_availability_sha256",
-            None,
-            "$.predictor_availability_result.Payload.output_sha256",
-        ),
+def _alpha_gate_fixture():
+    return {
+        "alpha_model_result": {
+            "statusCode": 200, "used_fallback": False, "row_count": 3953,
+            "as_of_month": 202610, "predictor_availability_sha256": "b" * 64,
+            "output_sha256": "c" * 64,
+            "consumption_receipt_key": "alpha-model/runs/example/consumption-receipt.json",
+            "consumption_receipt_sha256": "a" * 64,
+        },
+        "monthly_context": {"as_of_month": 202610, "run_id": "example"},
+        "predictor_availability_result": {"Payload": {"output_sha256": "b" * 64}},
     }
+
+
+@pytest.mark.parametrize("field,value,remove,accepted", [
+    (None, None, False, True),
+    ("statusCode", 500, False, False),
+    ("statusCode", "200", False, False),
+    ("used_fallback", True, False, False),
+    ("row_count", 0, False, False),
+    ("row_count", "3953", False, False),
+    ("as_of_month", 202609, False, False),
+    ("predictor_availability_sha256", "d" * 64, False, False),
+    ("output_sha256", None, True, False),
+    ("consumption_receipt_key", None, True, False),
+    ("consumption_receipt_key", "", False, False),
+    ("consumption_receipt_key", 17, False, False),
+    ("consumption_receipt_key", "alpha-model/runs/other/consumption-receipt.json", False, False),
+    ("consumption_receipt_key", "alpha-model/runs/example/expected_returns.csv", False, False),
+    ("consumption_receipt_sha256", None, True, False),
+    ("consumption_receipt_sha256", None, False, False),
+    ("consumption_receipt_sha256", "", False, False),
+    ("consumption_receipt_sha256", 17, False, False),
+    ("consumption_receipt_sha256", "a" * 63, False, False),
+    ("consumption_receipt_sha256", "a" * 65, False, False),
+    ("consumption_receipt_sha256", "a" * 64 + "\n", False, False),
+    ("consumption_receipt_sha256", "g" * 64, False, False),
+    ("consumption_receipt_sha256", "A" * 64, False, False),
+])
+def test_alpha_gate_requires_successful_exact_inputs_and_receipt(field, value, remove, accepted):
+    from jsonata import Jsonata
+
+    states = _definition()["States"]
+    gate = states["CheckAlphaModelResult"]
+    assert gate["QueryLanguage"] == "JSONata"
+    assert gate["Default"] == "AlphaModelFailed"
+    assert len(gate["Choices"]) == 1
+    assert gate["Choices"][0]["Next"] == "CheckPortfolioPublication"
+    condition = gate["Choices"][0]["Condition"]
+    expression = Jsonata(condition.removeprefix("{%").removesuffix("%}").strip())
+    fixture = _alpha_gate_fixture()
+    if remove:
+        fixture["alpha_model_result"].pop(field)
+    elif field:
+        fixture["alpha_model_result"][field] = value
+    expression.assign("states", {"input": fixture})
+    assert expression.evaluate({}) is accepted
+
+
+def test_alpha_result_selector_keeps_both_receipt_identities():
+    selector = _definition()["States"]["RunAlphaModel"]["ResultSelector"]
+    for field in ("consumption_receipt_key", "consumption_receipt_sha256"):
+        assert selector[f"{field}.$"] == f"$.Payload.{field}"
 
 
 def test_signal_master_is_gated_before_predictors():

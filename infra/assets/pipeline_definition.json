@@ -221,36 +221,12 @@
     "CheckAlphaModelResult": {
       "Choices": [
         {
-          "And": [
-            {
-              "NumericEquals": 200,
-              "Variable": "$.alpha_model_result.statusCode"
-            },
-            {
-              "BooleanEquals": false,
-              "Variable": "$.alpha_model_result.used_fallback"
-            },
-            {
-              "NumericGreaterThan": 0,
-              "Variable": "$.alpha_model_result.row_count"
-            },
-            {
-              "NumericEqualsPath": "$.monthly_context.as_of_month",
-              "Variable": "$.alpha_model_result.as_of_month"
-            },
-            {
-              "StringEqualsPath": "$.predictor_availability_result.Payload.output_sha256",
-              "Variable": "$.alpha_model_result.predictor_availability_sha256"
-            },
-            {
-              "IsPresent": true,
-              "Variable": "$.alpha_model_result.output_sha256"
-            }
-          ],
+          "Condition": "{% (\n  $r := $states.input.alpha_model_result;\n  $ctx := $states.input.monthly_context;\n  $c := $states.input.predictor_availability_result.Payload;\n  $type($r.statusCode) = \"number\" and $r.statusCode = 200 and\n  $type($r.used_fallback) = \"boolean\" and $r.used_fallback = false and\n  ($type($r.row_count) = \"number\" ? $r.row_count > 0 : false) and\n  $type($r.as_of_month) = \"number\" and $type($ctx.as_of_month) = \"number\" and $r.as_of_month = $ctx.as_of_month and\n  $type($r.predictor_availability_sha256) = \"string\" and $type($c.output_sha256) = \"string\" and $r.predictor_availability_sha256 = $c.output_sha256 and\n  $exists($r.output_sha256) and\n  ($type($ctx.run_id) = \"string\" ? $length($ctx.run_id) > 0 : false) and\n  ($type($r.consumption_receipt_key) = \"string\" and $type($ctx.run_id) = \"string\" ? $r.consumption_receipt_key = (\"alpha-model/runs/\" & $ctx.run_id & \"/consumption-receipt.json\") : false) and\n  ($type($r.consumption_receipt_sha256) = \"string\" ? $length($r.consumption_receipt_sha256) = 64 and $contains($r.consumption_receipt_sha256, /^[0-9a-f]{64}$/) : false)\n) %}",
           "Next": "CheckPortfolioPublication"
         }
       ],
       "Default": "AlphaModelFailed",
+      "QueryLanguage": "JSONata",
       "Type": "Choice"
     },
     "CheckPortfolioPublication": {
@@ -1152,6 +1128,8 @@
       "ResultPath": "$.alpha_model_result",
       "ResultSelector": {
         "as_of_month.$": "$.Payload.as_of_month",
+        "consumption_receipt_key.$": "$.Payload.consumption_receipt_key",
+        "consumption_receipt_sha256.$": "$.Payload.consumption_receipt_sha256",
         "output_sha256.$": "$.Payload.output_sha256",
         "predictor_availability_key.$": "$.Payload.predictor_availability_key",
         "predictor_availability_sha256.$": "$.Payload.predictor_availability_sha256",
