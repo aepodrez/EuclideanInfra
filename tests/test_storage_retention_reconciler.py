@@ -188,3 +188,49 @@ def test_malformed_issue_is_bounded_and_contains_no_object_keys():
         "dataset": "universe", "run_id": "bad", "reason": "invalid-historical-manifest",
         "object_count": 2, "bytes": result["malformed_run_bytes"],
     }]
+
+
+def test_13f_retention_keeps_shared_raw_checkpoint_hot_until_no_active_reference():
+    import hashlib
+
+    now = datetime(2026, 12, 21, tzinfo=timezone.utc)
+    s3 = FakeS3(now)
+    dataset = "institutional_holdings_13f"
+    prefix = f"pyData/Intermediate/_runs/{dataset}/"
+
+    def raw(run, index):
+        name = f"TR_13F_raw_s{index}.parquet"
+        return {"name": name, "key": f"{prefix}runs/{run}/shards/s{index}/{name}"}
+
+    old = [raw("old", i) for i in range(6)]
+    current = [old[0], *[raw("current", i) for i in range(1, 6)]]
+    for run, records in (("old", old), ("current", current)):
+        _complete(s3, prefix, dataset, run, current=run == "current", days_old=40 if run == "old" else 1)
+        manifest_key = f"{prefix}runs/{run}/manifest.json"
+        manifest = json.loads(s3.objects[manifest_key]); manifest["shard_count"] = 6
+        manifest["shards"] = [{"shard_index": i, "files": [record]} for i, record in enumerate(records)]
+        s3.add(manifest_key, manifest)
+        for record in records:
+            if record["key"] not in s3.objects:
+                s3.add(record["key"], b"raw", days_old=40 if run == "old" else 1, size=200_000)
+
+    # The next private shard may still depend on an older raw file not used by
+    # the last completed merge. Protect both independently.
+    private = {"dataset": dataset, "run_id": "next", "status": "shard_complete",
+               "shard_index": 1, "files": [old[1]]}
+    key = f"{prefix}runs/next/shards/s1/manifest.json"
+    s3.add(key, private)
+    s3.add(f"{prefix}shards/s1/latest.json", {"dataset": dataset, "run_id": "next", "manifest_key": key,
+            "manifest_sha256": hashlib.sha256(json.dumps(private, sort_keys=True, separators=(",", ":")).encode()).hexdigest()})
+    s3.tags[old[0]["key"]] = [{"Key": "euclidean-retention", "Value": "published-history"}]
+    result = reconcile_dataset(s3, "bucket", prefix, mode="apply", now=now)
+    assert result["errors"] == 0
+    assert s3.tags[old[0]["key"]] == [{"Key": "euclidean-retention", "Value": "active-checkpoint"}]
+    assert s3.tags[old[1]["key"]] == [{"Key": "euclidean-retention", "Value": "active-checkpoint"}]
+    assert s3.tags[old[2]["key"]] == [{"Key": "euclidean-retention", "Value": "published-history"}]
+    # A genuinely malformed private pointer blocks the 13F retention pass.
+    s3.add(f"{prefix}shards/s1/latest.json", {"dataset": dataset, "run_id": "next", "manifest_key": key,
+                                             "manifest_sha256": "bad"})
+    s3.put_tag_calls.clear()
+    failed = reconcile_dataset(s3, "bucket", prefix, mode="apply", now=now)
+    assert failed["errors"] == 1 and s3.put_tag_calls == []

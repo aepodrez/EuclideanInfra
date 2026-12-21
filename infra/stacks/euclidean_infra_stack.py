@@ -242,6 +242,15 @@ class EuclideanInfraStack(Stack):
                 expiration_in_days=30,
             ),
             s3.CfnBucket.RuleProperty(
+                id="archive-edgar-aggregation-checkpoints-60d",
+                status=lifecycle_status,
+                prefix="data-ingress/filings/_aggregation_checkpoints/",
+                object_size_greater_than=131072,
+                transitions=[s3.CfnBucket.TransitionProperty(
+                    storage_class="GLACIER_IR", transition_in_days=60,
+                )],
+            ),
+            s3.CfnBucket.RuleProperty(
                 id="archive-predictor-correction-evidence-60d",
                 status=lifecycle_status,
                 prefix="pyData/Predictors/_correction_plans/",
