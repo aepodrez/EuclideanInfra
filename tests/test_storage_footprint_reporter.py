@@ -24,7 +24,12 @@ def test_fixed_prefix_grouping_is_low_cardinality():
     assert _group("pyData/Intermediate/x") == "Intermediate"
     assert _group("alternative-data/company-web/direct/raw/x") == "company-web"
     assert _group("alternative-data/_runs/x") == "published alternative-data runs"
-    assert _group("control-plane/storage-footprint/latest.json") == "Other"
+    assert _group("control-plane/storage-footprint/latest.json") == "Control and operational records"
+    assert _group("alternative-data/youtube/raw/x") == "YouTube"
+    assert _group("alternative-data/wikimedia/normalized/x") == "Wikimedia"
+    assert _group("data-ingress/filings/x") == "EDGAR and other filing artifacts"
+    assert _group("pyData/Predictors/_correction_plans/x") == "Predictor correction evidence"
+    assert _group("unknown/x") == "Other"
 
 
 def test_report_aggregates_classes_growth_eligibility_and_cost():
@@ -185,3 +190,19 @@ def test_deadline_writes_versioned_diagnostic_without_replacing_latest(monkeypat
     assert len(s3.puts) == 1
     assert s3.puts[0].startswith("reports/reports/")
     assert "reports/latest.json" not in s3.puts
+
+
+def test_known_other_writes_do_not_create_new_cloudwatch_metric_dimensions():
+    now = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    keys = ["alternative-data/youtube/raw/a", "data-ingress/filings/b",
+            "pyData/Predictors/_correction_plans/c", "pyData/Predictors/d", "unknown/e"]
+    report = build_report(FakeS3([{"Contents": [{"Key": k, "Size": 100, "LastModified": now} for k in keys]}]), "bucket", now)
+    assert report["grouping_version"] == 2
+    assert report["groups"]["Other"]["new_7d_bytes"] == 100
+    assert report["groups"]["Predictor correction evidence"]["bytes"] == 100
+    assert report["totals"]["bytes"] == 500
+    metrics = reporter._metric_groups(report)
+    assert set(metrics) == {name for _, name in reporter.LEGACY_GROUPS} | {"Other"}
+    assert metrics["Other"]["bytes"] == 300
+    assert metrics["Predictors"]["bytes"] == 200
+    assert sum(row["bytes"] for row in metrics.values()) == 500

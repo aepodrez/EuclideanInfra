@@ -145,10 +145,11 @@ jobs:
           git fetch --no-tags origin main
           test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
           changed="$(git diff --name-only "$GITHUB_SHA^" "$GITHUB_SHA")"
-          if grep -Ev '^(\.github/workflows/deploy-infra\.yml|lambdas/storage_footprint_reporter/lambda_function\.py|infra/stacks/euclidean_infra_stack\.py|tests/test_storage_footprint_reporter\.py|tests/test_storage_lifecycle_iac\.py)$' <<< "$changed" | grep -q .; then
+          if grep -Ev '^(\.github/workflows/deploy-infra\.yml|lambdas/storage_footprint_reporter/lambda_function\.py|infra/stacks/euclidean_infra_stack\.py|tests/test_storage_footprint_reporter\.py|tests/test_storage_lifecycle_iac\.py|infra/tools/deploy_storage_archive_rule\.py)$' <<< "$changed" | grep -q .; then
             echo 'Scoped storage release contains unrelated paths' >&2
             exit 1
           fi
+          python infra/tools/deploy_storage_archive_rule.py
           aws lambda update-function-configuration \
             --function-name euclidean-storage-footprint-reporter \
             --memory-size 1536 >/dev/null
