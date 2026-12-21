@@ -31,7 +31,7 @@ RAW_PREFIXES = (
     "alternative-data/youtube/raw/",
     "alternative-data/common-crawl/raw/",
 )
-GROUPS = (
+LEGACY_GROUPS = (
     ("pyData/Intermediate/", "Intermediate"),
     ("pyData/Predictors/", "Predictors"),
     ("data-ingress/pit/", "PIT"),
@@ -40,6 +40,33 @@ GROUPS = (
     ("alternative-data/ats/", "ATS"),
     ("alternative-data/common-crawl/", "Common Crawl"),
     ("alternative-data/_runs/", "published alternative-data runs"),
+)
+# Keep the existing CloudWatch dimensions stable while the JSON report labels
+# known source families previously lumped into Other. Correction evidence is
+# separately visible but remains part of the historical Predictors metric.
+GROUPS = (
+    ("pyData/Predictors/_correction_plans/", "Predictor correction evidence"),
+    *LEGACY_GROUPS,
+    ("alternative-data/youtube/", "YouTube"),
+    ("alternative-data/wikimedia/", "Wikimedia"),
+    ("alternative-data/ftd/", "Other alternative feeds"),
+    ("alternative-data/labor/", "Other alternative feeds"),
+    ("alternative-data/warn/", "Other alternative feeds"),
+    ("alternative-data/_control/", "Control and operational records"),
+    ("data-ingress/", "EDGAR and other filing artifacts"),
+    ("cloudwatch-logs/", "Control and operational records"),
+    ("control-plane/", "Control and operational records"),
+    ("cloudformation/", "Control and operational records"),
+    ("deployment-templates/", "Control and operational records"),
+    ("infra/", "Control and operational records"),
+    ("universe/", "Universe and portfolio outputs"),
+    ("alpha-model/", "Universe and portfolio outputs"),
+    ("portfolio-construction/", "Universe and portfolio outputs"),
+    ("execution-model/", "Universe and portfolio outputs"),
+    ("Static/", "Static reference data"),
+    ("backfill/", "Historical backfills and mapping evidence"),
+    ("mapper-context/", "Historical backfills and mapping evidence"),
+    ("mapping-insights/", "Historical backfills and mapping evidence"),
 )
 _s3 = boto3.client("s3", config=Config(max_pool_connections=48))
 
@@ -270,6 +297,7 @@ def build_report(s3: Any, bucket: str, now: datetime, *, max_objects: int = MAX_
             totals["storage_class_bytes"][storage] += value
     return {
         "schema_version": 2,
+        "grouping_version": 2,
         "generated_at": now.isoformat().replace("+00:00", "Z"),
         "bucket": bucket,
         "scan": {
@@ -292,8 +320,20 @@ def build_report(s3: Any, bucket: str, now: datetime, *, max_objects: int = MAX_
     }
 
 
+def _metric_groups(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    # Preserve the original low-cardinality metrics and their historical basis.
+    legacy = {name: _empty_group() for _, name in LEGACY_GROUPS}
+    legacy["Other"] = _empty_group()
+    for name, row in report["groups"].items():
+        metric_name = "Predictors" if name == "Predictor correction evidence" else name
+        if metric_name not in legacy:
+            metric_name = "Other"
+        _merge_groups(legacy, {metric_name: row})
+    return legacy
+
+
 def _emit_metrics(report: dict[str, Any]) -> None:
-    for name, row in [("Total", report["totals"]), *report["groups"].items()]:
+    for name, row in [("Total", report["totals"]), *_metric_groups(report).items()]:
         payload = {
             "_aws": {"Timestamp": int(time.time() * 1000), "CloudWatchMetrics": [{
                 "Namespace": "Euclidean/StorageFootprint", "Dimensions": [["PrefixGroup"]],

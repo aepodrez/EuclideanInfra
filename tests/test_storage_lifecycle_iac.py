@@ -42,6 +42,12 @@ def test_cleanup_lifecycle_rules_are_enabled_by_default_for_production():
     assert rules["archive-published-history-glacier-instant"]["Transitions"] == [{
         "StorageClass": "GLACIER_IR", "TransitionInDays": 30,
     }]
+    evidence_rule = rules["archive-predictor-correction-evidence-60d"]
+    assert evidence_rule == {
+        "Id": "archive-predictor-correction-evidence-60d", "Status": "Enabled",
+        "Prefix": "pyData/Predictors/_correction_plans/", "ObjectSizeGreaterThan": 131072,
+        "Transitions": [{"StorageClass": "GLACIER_IR", "TransitionInDays": 60}],
+    }
     assert rules["archive-pit-raw-30d"]["Transitions"] == [{
         "StorageClass": "GLACIER", "TransitionInDays": 30,
     }]
@@ -158,3 +164,26 @@ def test_raw_archive_lifecycle_uses_30_days_and_glacier_flexible():
         assert rules[rule_id]["Transitions"] == [{
             "StorageClass": "GLACIER", "TransitionInDays": 30,
         }]
+
+
+def test_scoped_archive_rule_preserves_all_live_lifecycle_settings():
+    from tools.deploy_storage_archive_rule import RULE, apply_rule
+
+    class S3:
+        rules = [{"ID": "existing", "Status": "Enabled", "Filter": {"Prefix": "old/"},
+                  "Expiration": {"Days": 90}}]
+        puts = 0
+        def get_bucket_lifecycle_configuration(self, **kwargs):
+            return {"Rules": self.rules, "TransitionDefaultMinimumObjectSize": "all_storage_classes_128K"}
+        def put_bucket_lifecycle_configuration(self, **kwargs):
+            assert kwargs["TransitionDefaultMinimumObjectSize"] == "all_storage_classes_128K"
+            self.puts += 1
+            self.rules = kwargs["LifecycleConfiguration"]["Rules"]
+
+    s3 = S3()
+    original = s3.rules[0].copy()
+    assert apply_rule(s3) == "configured"
+    assert s3.rules == [original, RULE]
+    assert "Expiration" not in RULE
+    assert apply_rule(s3) == "already configured"
+    assert s3.puts == 1
