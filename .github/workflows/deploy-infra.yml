@@ -149,7 +149,7 @@ jobs:
             echo 'Scoped storage release contains unrelated paths' >&2
             exit 1
           fi
-          python infra/tools/deploy_storage_archive_rule.py
+          # Bucket lifecycle changes are applied separately by the scoped operator script.
           aws lambda update-function-configuration \
             --function-name euclidean-storage-footprint-reporter \
             --memory-size 1536 >/dev/null
