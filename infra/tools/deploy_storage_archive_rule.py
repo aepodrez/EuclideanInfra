@@ -1,4 +1,4 @@
-"""Add the scoped, nonexpiring correction-evidence lifecycle rule."""
+"""Add the scoped, nonexpiring historical-evidence lifecycle rules."""
 from __future__ import annotations
 
 import boto3
@@ -15,23 +15,33 @@ RULE = {
 }
 
 
+EDGAR_RULE = {
+    "ID": "archive-edgar-aggregation-checkpoints-60d",
+    "Status": "Enabled",
+    "Filter": {"And": {
+        "Prefix": "data-ingress/filings/_aggregation_checkpoints/",
+        "ObjectSizeGreaterThan": 131072,
+    }},
+    "Transitions": [{"Days": 60, "StorageClass": "GLACIER_IR"}],
+}
+
 def _configuration(s3):
     response = s3.get_bucket_lifecycle_configuration(Bucket=BUCKET)
     return response["Rules"], response["TransitionDefaultMinimumObjectSize"]
 
 
-def apply_rule(s3):
+def apply_rule(s3, rule=RULE):
     rules, minimum = _configuration(s3)
-    existing = [rule for rule in rules if rule["ID"] == RULE["ID"]]
+    existing = [item for item in rules if item["ID"] == rule["ID"]]
     if existing:
-        if existing != [RULE]:
-            raise RuntimeError("Correction evidence rule already exists with unexpected settings")
+        if existing != [rule]:
+            raise RuntimeError("Evidence archive rule already exists with unexpected settings")
         return "already configured"
     # Preserve every current rule and the bucket's transition-size default.
     # Abort if another release changed the configuration during preflight.
     if _configuration(s3) != (rules, minimum):
         raise RuntimeError("Bucket lifecycle configuration changed during preflight")
-    expected = [*rules, RULE]
+    expected = [*rules, rule]
     s3.put_bucket_lifecycle_configuration(
         Bucket=BUCKET, LifecycleConfiguration={"Rules": expected},
         TransitionDefaultMinimumObjectSize=minimum,
@@ -44,4 +54,6 @@ def apply_rule(s3):
 
 
 if __name__ == "__main__":
-    print("Correction-evidence archive rule", apply_rule(boto3.client("s3", region_name="us-east-1")))
+    s3 = boto3.client("s3", region_name="us-east-1")
+    for rule in (RULE, EDGAR_RULE):
+        print(rule["ID"], apply_rule(s3, rule))

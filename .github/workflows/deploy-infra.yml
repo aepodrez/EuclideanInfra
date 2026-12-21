@@ -57,6 +57,7 @@ jobs:
           [[ "$message" == *'[full-infra-deploy]'* ]] && scopes=$((scopes + 1))
           [[ "$message" == *'[scoped-monthly-readiness]'* ]] && scopes=$((scopes + 1))
           [[ "$message" == *'[scoped-storage-footprint]'* ]] && scopes=$((scopes + 1))
+          [[ "$message" == *'[scoped-storage-retention-operator]'* ]] && scopes=$((scopes + 1))
           [[ "$message" == *'[scoped-ibes-eps]'* ]] && scopes=$((scopes + 1))
           [[ "$message" == *'[scoped-month-end-hardening]'* ]] && scopes=$((scopes + 1))
           [[ "$message" == *'[scoped-predictor-dispatch]'* ]] && scopes=$((scopes + 1))
@@ -137,6 +138,17 @@ jobs:
         run: |
           npx --yes aws-cdk@2 synth
           python tools/deploy_scoped_monthly.py --scope month-end-hardening --sha "$GITHUB_SHA" --execute
+
+      - name: Validate scoped storage retention operator release
+        if: ${{ contains(github.event.head_commit.message, '[scoped-storage-retention-operator]') }}
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only "$GITHUB_SHA^" "$GITHUB_SHA")"
+          if grep -Ev '^(\.github/workflows/deploy-infra\.yml|lambdas/storage_retention_reconciler/lambda_function\.py|infra/stacks/euclidean_infra_stack\.py|infra/tools/deploy_storage_archive_rule\.py|tests/test_storage_retention_reconciler\.py|tests/test_storage_lifecycle_iac\.py)$' <<< "$changed" | grep -q .; then
+            echo 'Scoped retention release contains unrelated paths' >&2
+            exit 1
+          fi
+          echo 'Tests and scope validated. Apply the exact retention Lambda code and additive lifecycle rule using existing operator access.'
 
       - name: Deploy scoped storage-footprint reporter code
         if: ${{ contains(github.event.head_commit.message, '[scoped-storage-footprint]') }}

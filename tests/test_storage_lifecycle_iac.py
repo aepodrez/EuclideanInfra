@@ -48,6 +48,11 @@ def test_cleanup_lifecycle_rules_are_enabled_by_default_for_production():
         "Prefix": "pyData/Predictors/_correction_plans/", "ObjectSizeGreaterThan": 131072,
         "Transitions": [{"StorageClass": "GLACIER_IR", "TransitionInDays": 60}],
     }
+    assert rules["archive-edgar-aggregation-checkpoints-60d"] == {
+        "Id": "archive-edgar-aggregation-checkpoints-60d", "Status": "Enabled",
+        "Prefix": "data-ingress/filings/_aggregation_checkpoints/", "ObjectSizeGreaterThan": 131072,
+        "Transitions": [{"StorageClass": "GLACIER_IR", "TransitionInDays": 60}],
+    }
     assert rules["archive-pit-raw-30d"]["Transitions"] == [{
         "StorageClass": "GLACIER", "TransitionInDays": 30,
     }]
@@ -167,7 +172,7 @@ def test_raw_archive_lifecycle_uses_30_days_and_glacier_flexible():
 
 
 def test_scoped_archive_rule_preserves_all_live_lifecycle_settings():
-    from tools.deploy_storage_archive_rule import RULE, apply_rule
+    from tools.deploy_storage_archive_rule import EDGAR_RULE, RULE, apply_rule
 
     class S3:
         rules = [{"ID": "existing", "Status": "Enabled", "Filter": {"Prefix": "old/"},
@@ -187,3 +192,8 @@ def test_scoped_archive_rule_preserves_all_live_lifecycle_settings():
     assert "Expiration" not in RULE
     assert apply_rule(s3) == "already configured"
     assert s3.puts == 1
+    assert apply_rule(s3, EDGAR_RULE) == "configured"
+    assert s3.rules == [original, RULE, EDGAR_RULE]
+    assert "Expiration" not in EDGAR_RULE
+    assert apply_rule(s3, EDGAR_RULE) == "already configured"
+    assert s3.puts == 2

@@ -1,9 +1,11 @@
 """Audit and tag immutable dataset runs for S3 lifecycle management."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -145,6 +147,46 @@ def _issue(dataset: str, run_id: str, reason: str, objects: list[dict[str, Any]]
             "object_count": len(objects), "bytes": sum(int(item.get("Size", 0)) for item in objects)}
 
 
+def _active_13f_raw_keys(s3: Any, bucket: str, prefix: str, current: dict) -> tuple[set[str], dict[str, str | None]]:
+    """Protect raw objects shared by the current merge and private checkpoints."""
+    keys: set[str] = set()
+    pointer_etags = {}
+
+    def raw_key(files: list[dict], index: int) -> str:
+        filename = f"TR_13F_raw_s{index}.parquet"
+        records = [item for item in files if item.get("name") == filename]
+        if len(records) != 1:
+            raise ValueError(f"missing-active-13f-raw:s{index}")
+        key = str(records[0].get("key") or "")
+        if not re.fullmatch(re.escape(prefix + "runs/") + r"[^/]+/" + re.escape(f"shards/s{index}/{filename}"), key):
+            raise ValueError(f"invalid-active-13f-raw:s{index}")
+        return key
+
+    shards = current.get("shards") or []
+    if current.get("shard_count") != 6 or {row.get("shard_index") for row in shards} != set(range(6)) or len(shards) != 6:
+        raise ValueError("invalid-current-13f-shards")
+    for shard in shards:
+        index = shard["shard_index"]
+        keys.add(raw_key(shard.get("files", []), index))
+        pointer_key = f"{prefix}shards/s{index}/latest.json"
+        pointer, etag = _get_json(s3, bucket, pointer_key)
+        pointer_etags[pointer_key] = etag
+        if pointer is None:
+            continue
+        run_id = str(pointer.get("run_id") or "")
+        manifest_key = f"{prefix}runs/{run_id}/shards/s{index}/manifest.json"
+        if not run_id or "/" in run_id or pointer.get("manifest_key") != manifest_key or pointer.get("dataset") != "institutional_holdings_13f":
+            raise ValueError(f"invalid-latest-13f-pointer:s{index}")
+        manifest, _ = _get_json(s3, bucket, manifest_key)
+        digest = hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if (not manifest or manifest.get("status") != "shard_complete" or manifest.get("dataset") != "institutional_holdings_13f"
+                or manifest.get("run_id") != run_id or manifest.get("shard_index") != index
+                or pointer.get("manifest_sha256") != digest):
+            raise ValueError(f"invalid-latest-13f-manifest:s{index}")
+        keys.add(raw_key(manifest.get("files", []), index))
+    return keys, pointer_etags
+
+
 def reconcile_dataset(s3: Any, bucket: str, dataset_prefix: str, *, mode: str,
                       now: datetime, scan: ScanCounter | None = None) -> dict[str, Any]:
     counts = _empty_counts()
@@ -154,6 +196,8 @@ def reconcile_dataset(s3: Any, bucket: str, dataset_prefix: str, *, mode: str,
     current_run_id = None
     current_etag = None
     pointer_missing = False
+    keep_hot: set[str] = set()
+    shard_pointer_etags: dict[str, str | None] = {}
     try:
         pointer, current_etag = _get_json(s3, bucket, current_key)
         if pointer is None:
@@ -166,6 +210,8 @@ def reconcile_dataset(s3: Any, bucket: str, dataset_prefix: str, *, mode: str,
             manifest, _ = _get_json(s3, bucket, expected_manifest)
             if manifest is None or not _valid_manifest(manifest, dataset, current_run_id):
                 raise ValueError("invalid-current-manifest")
+            if dataset_prefix == "pyData/Intermediate/_runs/institutional_holdings_13f/":
+                keep_hot, shard_pointer_etags = _active_13f_raw_keys(s3, bucket, dataset_prefix, manifest)
     except (ClientError, ValueError, KeyError, TypeError) as exc:
         counts["errors"] = counts["malformed_runs"] = 1
         reason = str(exc) if isinstance(exc, ValueError) else "current-read-error"
@@ -196,6 +242,12 @@ def reconcile_dataset(s3: Any, bucket: str, dataset_prefix: str, *, mode: str,
             counts["current_bytes"] += sum(int(item.get("Size", 0)) for item in objects)
             continue
         objects, manifest, malformed = loaded[run_prefix]
+        # A historical raw file may be the live private or merged checkpoint.
+        # Leave it immediately accessible even when its owning run is old.
+        protected = [item for item in objects if item["Key"] in keep_hot]
+        counts["current_objects"] += len(protected)
+        counts["current_bytes"] += sum(int(item.get("Size", 0)) for item in protected)
+        objects = [item for item in objects if item["Key"] not in keep_hot]
         object_bytes = sum(int(item.get("Size", 0)) for item in objects)
         if malformed:
             counts["malformed_runs"] += 1
@@ -223,13 +275,25 @@ def reconcile_dataset(s3: Any, bucket: str, dataset_prefix: str, *, mode: str,
                 counts["orphan_bytes"] += object_bytes
                 candidates.append((objects, ORPHAN_VALUE))
 
-    if mode != "apply" or not candidates:
+    if mode != "apply" or (not candidates and not keep_hot):
         return {**counts, "issues": issues[:MAX_ISSUES]}
     _, final_etag = _get_json(s3, bucket, current_key)
     if final_etag != current_etag:
         counts["errors"] += 1
         issues.append(_issue(dataset, current_run_id or "__current__", "current-pointer-changed"))
         return {**counts, "issues": issues[:MAX_ISSUES]}
+    if any(_get_json(s3, bucket, key)[1] != etag for key, etag in shard_pointer_etags.items()):
+        counts["errors"] += 1
+        issues.append(_issue(dataset, current_run_id or "__current__", "13f-shard-pointer-changed"))
+        return {**counts, "issues": issues[:MAX_ISSUES]}
+    for key in sorted(keep_hot):
+        try:
+            # Also prevent a previously applied historical tag from moving a
+            # newly shared active checkpoint to retrieval-priced storage.
+            _merge_tag(s3, bucket, key, "active-checkpoint")
+        except ClientError:
+            counts["errors"] += 1
+            log.exception("failed to protect active 13f checkpoint")
 
     tag_jobs = [(item["Key"], value, int(item.get("Size", 0)))
                 for objects, value in candidates for item in objects]
